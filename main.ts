@@ -53,6 +53,7 @@ let filled = 0;
 let uid = 0;
 const lots: Lot[] = [];
 const pendingScalpBuys = new Set<string>();
+const pendingScalpSells = new Map<string, Lot>();
 const sleeveDone = new Set<string>();
 let lastScalpEntry = -10000;
 let pacerPending = false;
@@ -92,10 +93,21 @@ await runBars({
           });
         }
         if (f.symbol === PACER) pacerPending = false;
+        const sold = pendingScalpSells.get(f.client_id);
+        if (sold) {
+          pendingScalpSells.delete(f.client_id);
+          const at = lots.indexOf(sold);
+          if (at >= 0) lots.splice(at, 1);
+        }
       } else {
         pendingScalpBuys.delete(f.client_id);
         if (f.symbol === PACER) pacerPending = false;
-        for (const lot of lots) if (lot.selling) lot.selling = false;
+        const unsold = pendingScalpSells.get(f.client_id);
+        if (unsold) {
+          // A rejected exit keeps the lot open so the exit retries next bar.
+          pendingScalpSells.delete(f.client_id);
+          unsold.selling = false;
+        }
       }
     }
     if (bar < 0) return [];
@@ -121,16 +133,17 @@ await runBars({
       return id;
     };
 
-    const sellQty = (symbol: string, qty: bigint, tag: string): boolean => {
-      if (qty <= 0n) return false;
+    const sellQty = (symbol: string, qty: bigint, tag: string): string | null => {
+      if (qty <= 0n) return null;
+      const id = nextId(tag, bar);
       orders.push({
         side: 'sell',
         symbol,
         qty,
         max_slippage_bps: SELL_SLIP,
-        client_id: nextId(tag, bar),
+        client_id: id,
       });
-      return true;
+      return id;
     };
 
     // Sleeve exit first so a rejected sell retries on the following bars.
@@ -147,8 +160,9 @@ await runBars({
           sleeveDone.add(symbol);
           continue;
         }
-        // Buy at bar 17; if that fill was rejected, retry while still early.
-        if (bar <= SLEEVE_BAR + 23 && buy(symbol, size, 'sb')) sleeveDone.add(symbol);
+        // Buy at bar 17; sleeveDone is set only once the position is seen,
+        // so a rejected fill retries on the next bars while still early.
+        if (bar <= SLEEVE_BAR + 23) buy(symbol, size, 'sb');
       }
     }
 
@@ -163,9 +177,11 @@ await runBars({
         if (g >= TP_BPS || g <= SL_BPS || age >= MAX_AGE) {
           const held = state.positions.get(SCALP)?.qty ?? 0n;
           const qty = lot.qty < held ? lot.qty : held;
-          if (sellQty(SCALP, qty, 'cx')) {
+          const id = sellQty(SCALP, qty, 'cx');
+          if (id) {
+            // Keep the lot until the sell fill lands; a rejection reopens it.
             lot.selling = true;
-            lots.splice(i, 1);
+            pendingScalpSells.set(id, lot);
           }
         }
       }
